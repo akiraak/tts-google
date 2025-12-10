@@ -24,7 +24,7 @@ const Logger = {
 // ==========================================
 const DEFAULT_CONFIG = {
   tts: {
-    voice: "ja-JP-Chirp3-HD-Aoede", 
+    voice: "ja-JP-Chirp3-HD-Aoede", // デフォルト音声
     speed: 1.2,
     languageCode: "ja-JP",
   },
@@ -44,6 +44,7 @@ function loadConfig() {
     const { values } = parseArgs({
       options: {
         voice: { type: "string" },
+        model: { type: "string" }, // --model に対応
         speed: { type: "string" },
         chunk: { type: "string" },
         output: { type: "string", short: "o" },
@@ -58,7 +59,10 @@ function loadConfig() {
 
     const config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
     
+    // 引数による上書き (model も voice として扱う)
     if (values.voice) config.tts.voice = values.voice;
+    if (values.model) config.tts.voice = values.model;
+    
     if (values.speed) config.tts.speed = parseFloat(values.speed);
     if (values.chunk) config.text.chunkSize = parseInt(values.chunk, 10);
 
@@ -302,7 +306,7 @@ const AudioProcessor = {
 //  Main Flow
 // ==========================================
 async function main() {
-  console.log("=== 修正版 v6: 自動リトライ＆Hexダンプ＆引用符正規化 ===");
+  console.log("=== 修正版 v7: --model対応 & Aoedeデフォルト ===");
   
   const { config, args } = loadConfig();
   const fileManager = new FileManager();
@@ -311,7 +315,8 @@ async function main() {
     await fileManager.prepareWorkspace();
     
     Logger.info(`=== 音声生成開始 (Google TTS) ===`);
-    
+    Logger.info(`Model/Voice: ${config.tts.voice}`); // 選択されたモデルを表示
+
     // 1. テキスト取得
     const rawText = await readStdin();
     if (!rawText.trim()) throw new Error("テキストが空です。");
@@ -334,7 +339,7 @@ async function main() {
 
         await fileManager.saveFile(txtFileName, chunkText);
         
-        // ★ リトライ機能付きの生成呼び出しに変更
+        // ★ リトライ機能付きの生成呼び出し
         const audioBuffer = await AudioGenerator.generateWithRetry(chunkText, config.tts);
         const filePath = await fileManager.saveFile(`part_${seqNum}.mp3`, audioBuffer);
         
@@ -346,7 +351,7 @@ async function main() {
         // ★ エラー時の詳細Hexダンプ (犯人特定用)
         const hex = Buffer.from(chunkText).toString('hex').match(/../g).join(' ');
         Logger.error(`テキスト内容: "${chunkText}"`);
-        Logger.error(`HEX DUMP: ${hex.substring(0, 100)}...`); // 長すぎる場合は省略
+        Logger.error(`HEX DUMP: ${hex.substring(0, 100)}...`); 
         
         throw new Error(`Item ${index} failed: ${e.message}`);
       }
