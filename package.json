@@ -1,0 +1,31 @@
+{
+  "name": "tts-google",
+  "version": "1.0.0",
+  "description": "Google のサービスを使用してテキストの日本語音声を生成する",
+  "main": "index.js",
+
+  "bin": {
+    "tts-google": "./tts-google.js"
+  },
+
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/akiraak/tts-google.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/akiraak/tts-google/issues"
+  },
+  "homepage": "https://github.com/akiraak/tts-google#readme",
+  "dependencies": {
+    "@google-cloud/text-to-speech": "^6.4.0",
+    "@langchain/textsplitters": "^1.0.1",
+    "dotenv": "^17.2.3",
+    "fluent-ffmpeg": "^2.1.3"
+  }
+}
