@@ -306,8 +306,6 @@ const AudioProcessor = {
 //  Main Flow
 // ==========================================
 async function main() {
-  console.log("=== 修正版 v7: --model対応 & Aoedeデフォルト ===");
-  
   const { config, args } = loadConfig();
   const fileManager = new FileManager();
 

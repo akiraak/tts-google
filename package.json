@@ -3,11 +3,10 @@
   "version": "1.0.0",
   "description": "Google のサービスを使用してテキストの日本語音声を生成する",
   "main": "index.js",
-
   "bin": {
-    "tts-google": "./tts-google.js"
+    "tts-google": "./tts-google.js",
+    "tts-google-25pro": "./tts-google-25pro.js"
   },
-
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1"
   },
@@ -24,7 +23,10 @@
   "homepage": "https://github.com/akiraak/tts-google#readme",
   "dependencies": {
     "@google-cloud/text-to-speech": "^6.4.0",
+    "@google/genai": "^1.33.0",
+    "@google/generative-ai": "^0.24.1",
     "@langchain/textsplitters": "^1.0.1",
+    "commander": "^14.0.2",
     "dotenv": "^17.2.3",
     "fluent-ffmpeg": "^2.1.3"
   }
