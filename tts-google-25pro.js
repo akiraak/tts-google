@@ -7,8 +7,13 @@ const os = require("os");
 const { GoogleGenAI } = require("@google/genai");
 const { RecursiveCharacterTextSplitter } = require("@langchain/textsplitters");
 const ffmpeg = require("fluent-ffmpeg");
-const { program } = require("commander"); // commander を追加
+const { program } = require("commander");
 const { Readable } = require("stream");
+
+// ==========================================
+// ★ 設定: 並列処理数 (ここで変更可能)
+// ==========================================
+const CONCURRENCY_LIMIT = 3;
 
 // ==========================================
 //  Logger Utility
@@ -25,19 +30,21 @@ const Logger = {
 // ==========================================
 const DEFAULT_CONFIG = {
   tts: {
-    voice: "zephyr", // Gemini用のデフォルト音声
-    model: "gemini-2.5-pro-preview-tts", // モデル名
-    systemInstruction: "Please speak energetically in a slightly higher pitch.", // 指示文
+    voice: "zephyr",
+    model: "gemini-2.5-pro-preview-tts",
+    systemInstruction: "Please speak energetically in a slightly higher pitch.",
   },
   text: {
-    chunkSize: 500, // Geminiはコンテキストが広いので少し大きめに変更
+    chunkSize: 500,
     separators: ["\n\n", "\n", "。", "、", " ", ""],
   },
   audio: {
     normalization: { targetI: -16, targetTP: -1.5, targetLRA: 11 },
     paddingDuration: 1.0,
   },
-  processing: {},
+  processing: {
+    concurrency: CONCURRENCY_LIMIT, // 定数を適用
+  },
 };
 
 function loadConfig() {
@@ -50,18 +57,18 @@ function loadConfig() {
       .option("--voice <string>", "音声名 (例: zephyr)", DEFAULT_CONFIG.tts.voice)
       .option("--model <string>", "モデル名", DEFAULT_CONFIG.tts.model)
       .option("--chunk <number>", "テキスト分割サイズ", (val) => parseInt(val, 10))
-      .option("--debug-dir <path>", "デバッグ用ディレクトリパス");
+      .option("--debug-dir <path>", "デバッグ用ディレクトリパス")
+      .option("--concurrency <number>", "並列処理数", (val) => parseInt(val, 10)); // CLIでも上書きできるように追加
 
     program.parse(process.argv);
     const options = program.opts();
 
     const config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
     
-    // 引数による上書き
     if (options.voice) config.tts.voice = options.voice;
     if (options.model) config.tts.model = options.model;
-    
     if (options.chunk) config.text.chunkSize = options.chunk;
+    if (options.concurrency) config.processing.concurrency = options.concurrency;
 
     return {
       config,
@@ -71,7 +78,6 @@ function loadConfig() {
       },
     };
   } catch (e) {
-    // commanderは自動でエラーを表示して終了しますが、念のためキャッチ
     Logger.error(e.message);
     process.exit(1);
   }
@@ -82,7 +88,6 @@ function loadConfig() {
 // ==========================================
 
 async function readStdin() {
-  // TTYチェック: パイプで渡されていない場合のみ警告
   if (process.stdin.isTTY) {
     Logger.warn("入力テキストがありません。標準入力でテキストを待機中... (終了: Ctrl+D)");
   }
@@ -107,13 +112,11 @@ class FileManager {
     return path.join(this.workDir, fileName);
   }
 
-  // テキスト保存用
   async saveTextFile(fileName, data) {
     await fs.writeFile(this.getFilePath(fileName), data);
     return this.getFilePath(fileName);
   }
 
-  // PCMデータをMP3に変換して保存 (long-speech.jsのロジックを統合)
   savePcmAsMp3(fileName, pcmData) {
     return new Promise((resolve, reject) => {
       const outputPath = this.getFilePath(fileName);
@@ -121,7 +124,7 @@ class FileManager {
       
       ffmpeg(bufferStream)
         .inputFormat('s16le')
-        .inputOptions(['-ar 24000', '-ac 1']) // Geminiの出力仕様
+        .inputOptions(['-ar 24000', '-ac 1'])
         .audioBitrate('128k')
         .save(outputPath)
         .on('end', () => resolve(outputPath))
@@ -151,24 +154,15 @@ class FileManager {
 
 const TextProcessor = {
   sanitize(text) {
-    // 1. NFKC正規化
     let processed = text.normalize('NFKC');
-
-    // Geminiは比較的賢いので、過度な文字削除は行わず、
-    // 制御文字や明らかなノイズのみクリーンアップする方針に変更
-    processed = processed.replace(/[\x00-\x09\x0b\x0c\x0e-\x1f]/g, ''); // 制御文字削除
-    
-    // 連続する空白をまとめる
+    processed = processed.replace(/[\x00-\x09\x0b\x0c\x0e-\x1f]/g, '');
     processed = processed.replace(/\s+/g, ' '); 
-    // 文末の改行調整
     processed = processed.replace(/([。！？])\s*/g, '$1\n');
-
     return processed;
   },
 
   async splitText(text, config) {
     const cleanText = this.sanitize(text);
-
     const splitter = new RecursiveCharacterTextSplitter({
       chunkSize: config.chunkSize,
       chunkOverlap: 0,
@@ -176,7 +170,6 @@ const TextProcessor = {
     });
     
     const docs = await splitter.createDocuments([cleanText]);
-    
     return docs
       .map(d => {
         let content = d.pageContent.trim();
@@ -190,20 +183,15 @@ const TextProcessor = {
 const AudioGenerator = {
   client: new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }),
 
-  // 再帰的なリトライ機能
   async generateWithRetry(text, config, depth = 0) {
     try {
       return await this.generate(text, config);
     } catch (e) {
-      // エラー処理 (429 Too Many Requests など)
-      if (depth < 3) {
-        Logger.warn(`\n[Retry] エラー発生のため再試行します (Depth: ${depth + 1}) - ${e.message}`);
+      if (depth < 5) { // 並列化に伴いリトライ回数を少し増やした
+        const waitTime = 2000 * (depth + 1) + Math.random() * 1000; // ジッター（ゆらぎ）を追加
+        Logger.warn(`\n[Retry] エラー発生のため再試行します (Depth: ${depth + 1}, Wait: ${Math.floor(waitTime)}ms) - ${e.message}`);
         
-        // 待機時間を設けてリトライ
-        await new Promise(r => setTimeout(r, 2000 * (depth + 1)));
-
-        // 分割ロジックが必要な場合はここに記述するが、
-        // Geminiの場合文脈保持が難しいので単純リトライを優先
+        await new Promise(r => setTimeout(r, waitTime));
         return await this.generateWithRetry(text, config, depth + 1);
       }
       throw e;
@@ -211,7 +199,6 @@ const AudioGenerator = {
   },
 
   async generate(text, config) {
-    // long-speech.js のロジック: 指示文とテキストを結合
     const combinedText = `${config.systemInstruction}\n\n${text}`;
 
     const response = await this.client.models.generateContent({
@@ -228,12 +215,7 @@ const AudioGenerator = {
     });
 
     const data = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-
-    if (!data) {
-        throw new Error("音声データを受信できませんでした。");
-    }
-
-    // Base64 -> Buffer (PCM Data s16le)
+    if (!data) throw new Error("音声データを受信できませんでした。");
     return Buffer.from(data, 'base64');
   }
 };
@@ -284,6 +266,33 @@ const AudioProcessor = {
 };
 
 // ==========================================
+//  Concurrency Helper
+// ==========================================
+// 外部ライブラリ(p-limit等)を使わない簡易的な並列実行ヘルパー
+async function mapWithConcurrency(items, limit, asyncFn) {
+  const results = new Array(items.length);
+  const queue = items.map((item, index) => ({ item, index }));
+  
+  // ワーカーを作成
+  const workers = new Array(Math.min(limit, items.length)).fill(0).map(async () => {
+    while (queue.length > 0) {
+      const { item, index } = queue.shift();
+      try {
+        results[index] = await asyncFn(item, index);
+      } catch (error) {
+        // 個別のエラーは呼び出し元でキャッチされることを想定しているが、
+        // ここでは結果配列にエラーを残すか、全体を失敗させるか選べる。
+        // 今回は例外を投げて全体を止める。
+        throw error;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
+}
+
+// ==========================================
 //  Main Flow
 // ==========================================
 async function main() {
@@ -296,6 +305,7 @@ async function main() {
     Logger.info(`=== 音声生成開始 (Gemini TTS) ===`);
     Logger.info(`Model: ${config.tts.model}`);
     Logger.info(`Voice: ${config.tts.voice}`);
+    Logger.info(`Concurrency: ${config.processing.concurrency}`); // 並列数を表示
 
     // 1. テキスト取得
     const rawText = await readStdin();
@@ -305,38 +315,44 @@ async function main() {
     const textChunks = await TextProcessor.splitText(rawText, config.text);
     Logger.info(`テキストを ${textChunks.length} チャンクに分割しました。`);
 
-    // 3. 音声生成 (順次処理)
-    Logger.info(`生成中 (順次処理)...`);
-    
-    const audioFiles = [];
+    // 3. 音声生成 (並列処理)
+    Logger.info(`生成中 (並列数: ${config.processing.concurrency})...`);
 
-    for (const [index, chunkText] of textChunks.entries()) {
+    // 1つのチャンクを処理する関数
+    const processChunk = async (chunkText, index) => {
       const seqNum = String(index + 1).padStart(3, '0');
       const txtFileName = `part_${seqNum}.txt`;
       
       try {
-        process.stdout.write(`\r[${index + 1}/${textChunks.length}] 処理中... `);
-
+        // 並列実行時はログが混ざるため、開始と完了を明確に出力
+        // Logger.progress(); // プログレスバー風はやめる
+        
         await fileManager.saveTextFile(txtFileName, chunkText);
         
         // 生成 (PCM Buffer取得)
         const pcmBuffer = await AudioGenerator.generateWithRetry(chunkText, config.tts);
         
         // PCM -> MP3 変換保存
-        // Geminiの戻り値は生のPCMなので、ここでfluent-ffmpegを使ってmp3にする
         const mp3Path = await fileManager.savePcmAsMp3(`part_${seqNum}.mp3`, pcmBuffer);
         
-        audioFiles.push(mp3Path);
-
-        // レート制限対策の待機 (1秒)
-        await new Promise(r => setTimeout(r, 1000));
+        // 完了ログ
+        process.stdout.write(`\r[完了: ${index + 1}/${textChunks.length}] `);
         
+        return mp3Path;
+
       } catch (e) {
         Logger.error(`\n[ファイル: ${txtFileName}] 失敗`);
         Logger.error(`テキスト内容: "${chunkText.substring(0, 50)}..."`);
         throw new Error(`Item ${index} failed: ${e.message}`);
       }
-    }
+    };
+
+    // 並列実行ヘルパー経由で実行
+    const audioFiles = await mapWithConcurrency(
+      textChunks, 
+      config.processing.concurrency, 
+      processChunk
+    );
 
     Logger.info("\n全チャンク生成完了。");
 
